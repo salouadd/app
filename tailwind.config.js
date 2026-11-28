@@ -4,9 +4,9 @@ export default {
   theme: {
     extend: {
       colors: {
-        ink: '#0B0F19',
+        ink: '#090D16',
         panel: '#111827',
-        line: '#1F2937',
+        line: '#1E293B',
         cyan: '#06B6D4',
         emerald: '#10B981',
         amber: '#F59E0B',

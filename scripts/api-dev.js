@@ -1,14 +1,30 @@
 import { createServer } from 'node:http';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 import sessionHandler from '../api/session.js';
 import checkInsHandler from '../api/check-ins.js';
 import resultsHandler from '../api/results.js';
-import leaderboardHandler from '../api/leaderboard.js';
+import progressHandler from '../api/progress.js';
+import progressSummaryHandler from '../api/progress-summary.js';
+import reportHandler from '../api/report.js';
+import audienceHandler from '../api/audience.js';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const localEnv = path.join(root, '.env.local');
+if (existsSync(localEnv)) process.loadEnvFile(localEnv);
+if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+  process.env.ORGANIZER_CODE = '123456789';
+}
 
 const routes = new Map([
   ['/api/session', sessionHandler],
   ['/api/check-ins', checkInsHandler],
   ['/api/results', resultsHandler],
-  ['/api/leaderboard', leaderboardHandler],
+  ['/api/progress', progressHandler],
+  ['/api/progress-summary', progressSummaryHandler],
+  ['/api/report', reportHandler],
+  ['/api/audience', audienceHandler],
 ]);
 const maximumBodyBytes = 16 * 1024;
 

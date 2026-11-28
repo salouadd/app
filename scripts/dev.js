@@ -6,6 +6,9 @@ import path from 'node:path';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const localEnv = path.join(root, '.env.local');
 if (existsSync(localEnv)) process.loadEnvFile(localEnv);
+if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+  process.env.ORGANIZER_CODE = '123456789';
+}
 
 const children = [
   spawn(process.execPath, [path.join(root, 'scripts', 'api-dev.js')], {

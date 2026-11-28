@@ -64,6 +64,28 @@ alter table public.quiz_results
 create index if not exists quiz_results_by_session_score_time
   on public.quiz_results (session_id, score desc, elapsed_ms asc, created_at asc);
 
+create table if not exists public.audience_sessions (
+  id uuid primary key default gen_random_uuid(),
+  status text not null default 'waiting' check (status in ('waiting', 'running', 'completed')),
+  mission_index integer not null default 0 check (mission_index between 0 and 2),
+  mission_started_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.audience_participants (
+  id uuid primary key default gen_random_uuid(),
+  session_id uuid not null references public.audience_sessions(id) on delete cascade,
+  display_name text not null default 'Participant',
+  completed_missions jsonb not null default '[]'::jsonb,
+  ready_missions jsonb not null default '[]'::jsonb,
+  carryover jsonb,
+  updated_at timestamptz not null default now(),
+  unique (session_id, id)
+);
+
+alter table public.audience_participants
+  add column if not exists ready_missions jsonb not null default '[]'::jsonb;
+
 insert into public.quiz_sessions (id, status)
 values ('00000000-0000-4000-8000-000000000001', 'waiting')
 on conflict (id) do nothing;
@@ -77,3 +99,5 @@ alter table public.app_state enable row level security;
 alter table public.check_ins enable row level security;
 alter table public.quiz_results enable row level security;
 alter table public.quiz_progress enable row level security;
+alter table public.audience_sessions enable row level security;
+alter table public.audience_participants enable row level security;

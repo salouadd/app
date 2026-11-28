@@ -20,7 +20,7 @@ Après chaque réponse, la progression individuelle apparaît dans le quiz et da
 
 ## Développement local
 
-Copie `.env.example` vers `.env.local`, remplis les variables Supabase, ajoute `GROQ_API_KEY` pour activer les rapports IA et choisis un code organisateur privé. Ne partage ni ne publie ces clés. Lance ensuite :
+Copie `.env.example` vers `.env.local`, remplis les variables Supabase et ajoute `GROQ_API_KEY` pour activer les rapports IA. Sans configuration Supabase complète, le serveur local utilise le code organisateur `123456789`; sur Vercel, configure un code privé dans `ORGANIZER_CODE`. Ne partage ni ne publie les clés. Lance ensuite :
 
 ```powershell
 npm.cmd install
@@ -37,3 +37,13 @@ En local, l’API et l’application tournent sur le même ordinateur. Pour test
 - Le serveur valide le chemin suivi, limite les corrections à trois tentatives et recalcule les résultats à partir des réponses.
 - Le rapport final met en évidence des points forts et des axes de progression à partir des décisions, de leurs conséquences, du temps de réponse et des réflexions facultatives. Il ne prétend pas décrire la personnalité du participant.
 - Les réponses et réflexions ne sont envoyées à Groq qu’après consentement explicite. Le pseudo et l’identifiant du participant ne sont pas transmis au modèle. Le rapport est stocké dans Supabase avec le résultat. Ne saisissez aucune information personnelle ou sensible.
+
+## Parcours narratif et Mode Audience
+
+- Le simulateur présente les choix comme des décisions opérationnelles. Pendant la mission, il affiche leurs conséquences visibles, les modifications de télémétrie et les changements de topologie plutôt que des mentions « juste » ou « faux ».
+- Une phase de rattrapage ciblée peut être utilisée une seule fois après une conséquence négative. Elle limite une partie des dégâts mais reste pénalisante en temps et en disponibilité.
+- Le risque, la disponibilité, le VLAN et l’état RPO sont reportés à la mission suivante du même parcours.
+- En Mode Audience, l’organisateur crée une session avec son code privé, affiche le QR code et démarre la Mission 1.
+- L’organisateur reste dans une salle d’observation avec l’état de chaque participant; son appareil ne rejoint pas la mission.
+- Chaque participant rejoint depuis son appareil. Après une mission, il choisit « Je suis prêt pour la mission suivante » et attend dans la salle de groupe.
+- La mission suivante démarre automatiquement pour tous lorsque chaque participant l’a demandée. Pour ajouter la colonne de synchronisation des participants à une base existante, réexécutez `supabase/schema.sql` dans Supabase.

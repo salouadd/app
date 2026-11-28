@@ -1,397 +1,742 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { defaultScenarios } from './data/scenarios.js';
-import CheckIn from './components/CheckIn.jsx';
-import GroupWaitingRoom from './components/GroupWaitingRoom.jsx';
-import ResultSummary from './components/ResultSummary.jsx';
-import ScenarioBuilder from './components/ScenarioBuilder.jsx';
-import Simulator from './components/Simulator.jsx';
-import { createRun, getCurrentRunTime, getTotalQuestionCount } from './lib/scenarioRun.js';
+import { useEffect, useMemo, useState } from 'react';
+import QRCode from 'qrcode';
+import DebriefReport from './components/DebriefReport.jsx';
+import WarRoom from './components/WarRoom.jsx';
+import { createCustomMission, missions as builtInMissions } from './data/missions.js';
 
 const STORAGE_KEYS = {
-  customScenarios: 'decisionlab.customScenarios.v1',
-  progress: 'decisionlab.progress.v3',
+  customMissions: 'netresilience.customMissions.v1',
+  scores: 'netresilience.scores.v1',
 };
 
 function readStorage(key, fallback) {
   try {
-    const value = localStorage.getItem(key);
-    return value ? JSON.parse(value) : fallback;
+    const raw = window.localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
   } catch (error) {
-    console.error(`Impossible de lire ${key} depuis le stockage local.`, error);
+    console.error(`Impossible de lire la clé ${key} du stockage local.`, error);
     return fallback;
   }
 }
 
-function initialRun() {
-  if (new URLSearchParams(window.location.search).get('checkin') === '1') {
-    return { screen: 'checkin', run: null };
-  }
-  const saved = readStorage(STORAGE_KEYS.progress, null);
-  if (!saved || typeof saved !== 'object' || !saved.run?.participant ||
-      !['simulation', 'waiting', 'results'].includes(saved.screen)) {
-    return { screen: 'catalog', run: null };
-  }
-  const knownScenarioIds = new Set(defaultScenarios.map((scenario) => scenario.id));
-  if (!Array.isArray(saved.run.scenarioIds) ||
-      saved.run.scenarioIds.some((id) => !knownScenarioIds.has(id))) {
-    return { screen: 'catalog', run: null };
-  }
-  return saved;
+function Mark() {
+  return <span className="brand-mark" aria-hidden="true"><i /><i /><i /><i /></span>;
 }
 
-function IconMark() {
-  return <span className="brand-mark" aria-hidden="true"><span /><span /><span /><span /></span>;
-}
-
-function ScenarioCard({ scenario, index }) {
+function MissionCard({ mission, index, history, onStart }) {
+  const best = history.filter((record) => record.missionId === mission.id).reduce((max, record) => Math.max(max, record.score), 0);
   return (
-    <article className="scenario-card">
-      <div className="scenario-card-top">
-        <span className={`domain-tag tag-${scenario.accent || 'cyan'}`}><span className="status-dot" />{scenario.domain}</span>
-        <span className="scenario-index">{String(index + 1).padStart(2, '0')}</span>
-      </div>
-      <h3>{scenario.title}</h3>
-      <p className="scenario-description">{scenario.description || scenario.objective}</p>
-      <div className="scenario-objective"><span>OBJECTIF LOGIQUE</span><p>{scenario.objective}</p></div>
-      <div className="scenario-card-footer">
-        <div className="scenario-meta"><span>◈ {scenario.difficulty}</span><span>◷ {scenario.duration}</span><span>▤ {scenario.questionCount ?? scenario.steps.length} étapes</span></div>
-        <span className="scenario-open">{scenario.custom ? 'Local uniquement' : 'Inclus au parcours'} <span>✓</span></span>
+    <article className="mission-card">
+      <div className="mission-card-top"><span className="mission-category"><i />{mission.category}</span><span className="mission-number">{String(index + 1).padStart(2, '0')}</span></div>
+      <h3>{mission.title}</h3>
+      <p className="mission-summary">{mission.situation}</p>
+      <div className="mission-objective"><span>OBJECTIF DE MISSION</span><p>{mission.objective}</p></div>
+      <div className="mission-card-bottom">
+        <div><span>{mission.difficulty}</span><span>{mission.duration}</span>{best > 0 && <span className="best-score">RECORD {best}%</span>}</div>
+        <button type="button" className="launch-link" onClick={() => onStart(mission)}>Ouvrir la mission <span>→</span></button>
       </div>
     </article>
   );
 }
 
-export default function App() {
-  const [customScenarios, setCustomScenarios] = useState(() => {
-    const stored = readStorage(STORAGE_KEYS.customScenarios, []);
-    return Array.isArray(stored) ? stored : [];
-  });
-  const [{ screen, run }, setSession] = useState(initialRun);
-  const [activeTab, setActiveTab] = useState('catalog');
-  const [organizerAuthorized, setOrganizerAuthorized] = useState(false);
-  const [notice, setNotice] = useState('');
-  const progressSaveQueue = useRef(Promise.resolve());
-  const scenarios = useMemo(
-    () => [...defaultScenarios, ...(organizerAuthorized ? customScenarios : [])],
-    [customScenarios, organizerAuthorized],
+function AudienceModal({ missions, selectedId, onSelect, onClose, onLaunch }) {
+  const [qrData, setQrData] = useState('');
+  const [linkStatus, setLinkStatus] = useState('');
+  const [organizerCode, setOrganizerCode] = useState(
+    window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+      ? '123456789'
+      : '',
   );
-  const activeScenario = scenarios.find((scenario) => scenario.id === run?.scenarioId);
-  const resultScenarios = (run?.scenarioIds || []).map((id) => scenarios.find((scenario) => scenario.id === id)).filter(Boolean);
+  const [sessionId, setSessionId] = useState('');
+  const [isCreating, setIsCreating] = useState(false);
+  const [sessionError, setSessionError] = useState('');
+  const [participants, setParticipants] = useState([]);
+  const [isStarting, setIsStarting] = useState(false);
+  const selected = missions.find((mission) => mission.id === builtInMissions[0].id) || missions[0];
+  const shareUrl = useMemo(() => {
+    const url = new URL(window.location.href);
+    url.search = '';
+    url.hash = '';
+    if (selected) url.searchParams.set('mission', selected.id);
+    if (sessionId) url.searchParams.set('audienceSession', sessionId);
+    return url.toString();
+  }, [selected, sessionId]);
+
+  useEffect(() => {
+    let active = true;
+    QRCode.toDataURL(shareUrl, {
+      errorCorrectionLevel: 'M',
+      margin: 2,
+      width: 240,
+      color: { dark: '#e2e8f0', light: '#111827' },
+    }).then((dataUrl) => {
+      if (active) setQrData(dataUrl);
+    }).catch((error) => {
+      console.error('Impossible de générer le QR code de la mission.', error);
+      if (active) setLinkStatus('QR indisponible — le lien reste copiable.');
+    });
+    return () => { active = false; };
+  }, [shareUrl]);
+
+  useEffect(() => {
+    if (!sessionId) return undefined;
+    let active = true;
+    async function refreshParticipants() {
+      try {
+        const response = await fetch(`/api/audience?sessionId=${encodeURIComponent(sessionId)}`);
+        const body = await response.json();
+        if (response.ok && active) setParticipants(body.participants || []);
+      } catch (error) {
+        console.error('Impossible de rafraîchir les participants audience.', error);
+      }
+    }
+    refreshParticipants();
+    const timer = window.setInterval(refreshParticipants, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [sessionId]);
+
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setLinkStatus('Lien copié.');
+    } catch (error) {
+      console.error('Impossible de copier le lien de la mission.', error);
+      setLinkStatus('Copie indisponible dans ce navigateur. Sélectionnez le lien manuellement.');
+    }
+  }
+
+  async function createAudienceSession() {
+    setIsCreating(true);
+    setSessionError('');
+    try {
+      const response = await fetch('/api/audience', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-organizer-code': organizerCode,
+        },
+        body: JSON.stringify({ action: 'create' }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || 'Impossible de créer la session audience.');
+      setSessionId(body.session.id);
+      setLinkStatus('Salle d’attente créée. Les participants peuvent maintenant saisir leur pseudo.');
+    } catch (error) {
+      setSessionError(error.message);
+    } finally {
+      setIsCreating(false);
+    }
+  }
+
+  async function startAudience() {
+    if (!sessionId) return;
+    setIsStarting(true);
+    setSessionError('');
+    try {
+      const response = await fetch('/api/audience', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-organizer-code': organizerCode,
+        },
+        body: JSON.stringify({ action: 'start', sessionId }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || 'Impossible de démarrer le parcours.');
+      onLaunch(builtInMissions[0], sessionId, organizerCode);
+    } catch (error) {
+      setSessionError(error.message);
+    } finally {
+      setIsStarting(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="audience-modal" role="dialog" aria-modal="true" aria-labelledby="audience-title">
+        <button type="button" className="modal-close" onClick={onClose} aria-label="Fermer">×</button>
+        <div className="audience-modal-head"><span className="section-kicker">PARTAGE POUR LA SALLE</span><h2 id="audience-title">Mode Audience <span>/ QR</span></h2><p>Le parcours commence automatiquement par la première mission : {selected.title}.</p></div>
+        <label className="field-label" htmlFor="audience-organizer-code">CODE ORGANISATEUR PRIVÉ</label>
+        <input
+          id="audience-organizer-code"
+          type="password"
+          value={organizerCode}
+          onChange={(event) => setOrganizerCode(event.target.value)}
+          placeholder="Code configuré dans Vercel"
+          autoComplete="current-password"
+        />
+        {sessionError && <p className="form-error" role="alert">{sessionError}</p>}
+        <div className="audience-share">
+          <div className="qr-frame">{qrData ? <img src={qrData} alt={`QR code pour ${selected?.title}`} /> : <span>Génération du QR…</span>}</div>
+          <div className="audience-link-area">
+            <span className="section-kicker">LIEN DE SESSION</span>
+            <a className="share-url" href={shareUrl}>{shareUrl}</a>
+            <small>Après déploiement, ce lien utilisera le domaine Vercel de votre application.</small>
+            <button type="button" className="secondary-button copy-button" onClick={copyLink}>Copier le lien</button>
+            {linkStatus && <span className="copy-status" role="status">{linkStatus}</span>}
+          </div>
+        </div>
+        {sessionId && (
+          <div className="audience-participants">
+            <span className="section-kicker">PARTICIPANTS INSCRITS · {participants.length}</span>
+            {participants.length === 0
+              ? <p>En attente des pseudos des participants.</p>
+              : <ul>{participants.map((participant) => <li key={participant.id}>{participant.display_name}</li>)}</ul>}
+          </div>
+        )}
+        <div className="audience-modal-footer">
+          <span>{sessionId ? 'SALLE D’ATTENTE · LA MISSION ATTEND VOTRE DÉPART' : 'CRÉEZ D’ABORD LA SALLE D’ATTENTE'}</span>
+          {sessionId
+            ? <button type="button" className="primary-button" disabled={isStarting || participants.length === 0} onClick={startAudience}>{isStarting ? 'Démarrage…' : `Démarrer : ${selected.title}`} <span>→</span></button>
+            : <button type="button" className="primary-button" disabled={!organizerCode || isCreating} onClick={createAudienceSession}>{isCreating ? 'Création…' : 'Créer la salle d’attente'} <span>→</span></button>}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function CustomMissionForm({ onSave, onCancel }) {
+  const [form, setForm] = useState({ title: '', situation: '', objective: '' });
+  const [error, setError] = useState('');
+
+  function submit(event) {
+    event.preventDefault();
+    try {
+      onSave(createCustomMission(form));
+      setError('');
+    } catch (validationError) {
+      setError(validationError.message);
+    }
+  }
+
+  return (
+    <form className="custom-mission-form" onSubmit={submit}>
+      <div><span className="section-kicker">ÉDITEUR LOCAL</span><h3>Créer une mission d’exercice</h3><p>La mission est enregistrée uniquement dans ce navigateur. Elle suit un scénario générique de diagnostic et de réponse proportionnée.</p></div>
+      <label>Titre<input maxLength="90" value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} placeholder="Ex. Perte de connectivité sur un site distant" required /></label>
+      <label>Situation<input maxLength="240" value={form.situation} onChange={(event) => setForm({ ...form, situation: event.target.value })} placeholder="Décrivez les symptômes observés et le contexte" required /></label>
+      <label>Objectif<input maxLength="180" value={form.objective} onChange={(event) => setForm({ ...form, objective: event.target.value })} placeholder="Quelle capacité souhaitez-vous entraîner ?" required /></label>
+      {error && <p className="form-error" role="alert">{error}</p>}
+      <div className="custom-form-actions"><button type="button" className="secondary-button" onClick={onCancel}>Annuler</button><button type="submit" className="primary-button">Enregistrer la mission</button></div>
+    </form>
+  );
+}
+
+function AudienceOrganizerRoom({ sessionId, onClose }) {
+  const [room, setRoom] = useState(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    async function refresh() {
+      try {
+        const response = await fetch(`/api/audience?sessionId=${encodeURIComponent(sessionId)}`);
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || 'Impossible de charger la salle audience.');
+        if (active) {
+          setRoom(body);
+          setError('');
+        }
+      } catch (requestError) {
+        if (active) setError(requestError.message);
+      }
+    }
+    refresh();
+    const timer = window.setInterval(refresh, 1500);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [sessionId]);
+
+  const session = room?.session;
+  const missionIndex = session?.mission_index ?? 0;
+  const mission = builtInMissions[missionIndex];
+  const participants = room?.participants || [];
+  const readyCount = participants.filter((participant) =>
+    Array.isArray(participant.ready_missions) && participant.ready_missions.includes(missionIndex)).length;
+  const hasNextMission = session?.status === 'running' && missionIndex + 1 < builtInMissions.length;
+
+  function getParticipantStatus(participant) {
+    if (session?.status === 'completed') return 'Parcours terminé';
+    if (session?.status === 'waiting') return 'Inscrit · en attente du départ';
+    if (participant.ready_missions?.includes(missionIndex)) return 'Prêt · attend le groupe';
+    if (participant.completed_missions?.includes(missionIndex)) return 'Mission terminée · prêt attendu';
+    return 'Mission en cours';
+  }
+
+  return (
+    <main className="audience-organizer-room page-shell">
+      <div className="audience-organizer-topline">
+        <div><span className="live-indicator" /> SALLE ORGANISATEUR <span>/ OBSERVATION</span></div>
+        <button type="button" className="secondary-button" onClick={onClose}>Fermer la salle</button>
+      </div>
+      <section className="audience-organizer-briefing">
+        <div>
+          <span className="section-kicker">MISSION {String(missionIndex + 1).padStart(2, '0')} · {mission?.category || 'PARCOURS TERMINÉ'}</span>
+          <h1>{session?.status === 'completed' ? 'Parcours terminé.' : mission?.title || 'Chargement de la mission…'}</h1>
+          <p>Votre rôle est d’observer le groupe. Vous ne participez pas à la mission.</p>
+        </div>
+        <div className="audience-ready-counter">
+          <span>{hasNextMission
+            ? `PRÊTS POUR LA MISSION ${String(missionIndex + 2).padStart(2, '0')}`
+            : session?.status === 'waiting' ? 'DÉPART DU GROUPE' : 'PARCOURS'}</span>
+          <strong>{hasNextMission ? <>{readyCount}<small> / {participants.length}</small></> : '—'}</strong>
+          <small>{session?.status === 'waiting'
+            ? 'Le groupe commencera ensemble avec la mission 01.'
+            : hasNextMission
+              ? readyCount === participants.length && participants.length > 0
+                ? 'Tout le groupe est prêt : la mission suivante démarre.'
+                : `La mission ${String(missionIndex + 1).padStart(2, '0')} est en cours. Chaque participant doit la terminer puis confirmer qu’il est prêt.`
+              : session?.status === 'completed'
+                ? 'Le parcours est terminé.'
+                : 'Dernière mission du parcours.'}</small>
+        </div>
+      </section>
+      <section className="audience-organizer-list">
+        <div className="audience-organizer-list-head">
+          <div><span className="section-kicker">SUIVI EN DIRECT</span><h2>Participants · {participants.length}</h2></div>
+          <span className="audience-poll-indicator"><i /> ACTUALISATION AUTOMATIQUE</span>
+        </div>
+        {error && <p className="form-error" role="alert">{error}</p>}
+        {participants.length === 0
+          ? <p className="audience-organizer-empty">En attente des participants inscrits.</p>
+          : (
+            <ul>
+              {participants.map((participant) => (
+                <li key={participant.id}>
+                  <strong>{participant.display_name}</strong>
+                  <span>{getParticipantStatus(participant)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+      </section>
+    </main>
+  );
+}
+
+export default function App() {
+  const [customMissions, setCustomMissions] = useState(() => {
+    const value = readStorage(STORAGE_KEYS.customMissions, []);
+    return Array.isArray(value) ? value : [];
+  });
+  const [scoreHistory, setScoreHistory] = useState(() => {
+    const value = readStorage(STORAGE_KEYS.scores, []);
+    return Array.isArray(value) ? value : [];
+  });
+  const [screen, setScreen] = useState('catalog');
+  const [activeMission, setActiveMission] = useState(null);
+  const [lastResult, setLastResult] = useState(null);
+  const [showAudience, setShowAudience] = useState(false);
+  const [audienceMissionId, setAudienceMissionId] = useState(builtInMissions[0].id);
+  const [showCustomForm, setShowCustomForm] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [audienceMode, setAudienceMode] = useState(false);
+  const [isAudienceOrganizer, setIsAudienceOrganizer] = useState(false);
+  const [audienceWaitingMode, setAudienceWaitingMode] = useState('start');
+  const [audienceMissionIndex, setAudienceMissionIndex] = useState(0);
+  const [missionCarryover, setMissionCarryover] = useState(null);
+  const [audienceSessionId, setAudienceSessionId] = useState('');
+  const [audienceParticipantId, setAudienceParticipantId] = useState('');
+  const [audienceOrganizerCode, setAudienceOrganizerCode] = useState('');
+  const [audienceDisplayName, setAudienceDisplayName] = useState('');
+  const [audienceJoinError, setAudienceJoinError] = useState('');
+  const [audienceJoining, setAudienceJoining] = useState(false);
+  const availableMissions = useMemo(() => [...builtInMissions, ...customMissions], [customMissions]);
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEYS.customScenarios, JSON.stringify(customScenarios));
+      window.localStorage.setItem(STORAGE_KEYS.customMissions, JSON.stringify(customMissions));
     } catch (error) {
-      console.error('Impossible d’enregistrer les scénarios dans le stockage local.', error);
-      setNotice('Enregistrement impossible : le stockage local du navigateur est indisponible ou saturé.');
+      console.error('Impossible d’enregistrer les missions personnalisées.', error);
+      setNotice('Missions personnalisées non enregistrées : le stockage local est indisponible ou saturé.');
     }
-  }, [customScenarios]);
+  }, [customMissions]);
 
   useEffect(() => {
     try {
-      if (run) localStorage.setItem(STORAGE_KEYS.progress, JSON.stringify({ screen, run }));
-      else localStorage.removeItem(STORAGE_KEYS.progress);
+      window.localStorage.setItem(STORAGE_KEYS.scores, JSON.stringify(scoreHistory));
     } catch (error) {
-      console.error('Impossible d’enregistrer la progression dans le stockage local.', error);
-      setNotice('Progression non sauvegardée : le stockage local du navigateur est indisponible ou saturé.');
+      console.error('Impossible d’enregistrer les scores.', error);
+      setNotice('Scores non enregistrés : le stockage local est indisponible ou saturé.');
     }
-  }, [run, screen]);
+  }, [scoreHistory]);
 
-  function startGroupCheckIn() {
-    setNotice('');
-    setSession({ screen: 'checkin', run: null });
-    setActiveTab('catalog');
+  useEffect(() => {
+    const requestedMission = new URLSearchParams(window.location.search).get('mission');
+    const audienceSession = new URLSearchParams(window.location.search).get('audienceSession');
+    const sharedMission = availableMissions.find((mission) => mission.id === requestedMission);
+    if (sharedMission && screen === 'catalog') {
+      setActiveMission(sharedMission);
+      if (audienceSession) {
+        setAudienceMode(true);
+        setAudienceSessionId(audienceSession);
+        setAudienceMissionIndex(builtInMissions.findIndex((mission) => mission.id === sharedMission.id));
+        setScreen('audienceJoin');
+      } else {
+        setScreen('warroom');
+      }
+    }
+  }, [availableMissions, screen]);
+
+  useEffect(() => {
+    if (!audienceSessionId) return undefined;
+    let active = true;
+
+    async function synchronizeAudience() {
+      try {
+        const response = await fetch(`/api/audience?sessionId=${encodeURIComponent(audienceSessionId)}`);
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || 'Impossible de synchroniser la session audience.');
+        if (!active) return;
+        if (body.session.status === 'completed') {
+          if (isAudienceOrganizer) return;
+          setNotice('Le parcours audience est terminé.');
+          return;
+        }
+        if (isAudienceOrganizer) return;
+        if (body.session.status === 'waiting') {
+          if (screen === 'warroom') setScreen('audienceWaiting');
+          return;
+        }
+        if (body.session.status === 'running' && audienceParticipantId && body.session.mission_index !== audienceMissionIndex) {
+          const nextMission = builtInMissions[body.session.mission_index];
+          if (nextMission) {
+            setAudienceMissionIndex(body.session.mission_index);
+            setActiveMission(nextMission);
+            setLastResult(null);
+            const participant = body.participants.find((item) => item.id === audienceParticipantId);
+            if (participant?.carryover) setMissionCarryover(participant.carryover);
+            setScreen('warroom');
+          }
+          return;
+        }
+        if (body.session.status === 'running' && audienceParticipantId && (screen === 'audienceJoin' || screen === 'audienceWaiting')) {
+          const participant = body.participants.find((item) => item.id === audienceParticipantId);
+          const currentMissionCompleted = participant?.completed_missions?.includes(audienceMissionIndex);
+          if (!currentMissionCompleted && audienceWaitingMode === 'start') setScreen('warroom');
+        }
+      } catch (error) {
+        if (active) setNotice(error.message);
+      }
+    }
+
+    synchronizeAudience();
+    const timer = window.setInterval(synchronizeAudience, 2500);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [audienceSessionId, audienceParticipantId, audienceMissionIndex, audienceWaitingMode, isAudienceOrganizer, screen]);
+
+  function startMission(mission) {
+    setActiveMission(mission);
+    setLastResult(null);
+    setShowAudience(false);
+    setScreen('warroom');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
-  async function registerParticipant(username) {
-    const response = await fetch('/api/check-ins', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username }),
-    });
-    const body = await response.json();
-    if (!response.ok) throw new Error(body.error || 'Impossible de créer le check-in.');
-    return { username: body.username, checkInId: body.checkInId, sessionId: body.sessionId };
+  function startAudienceMission(mission, sessionId, organizerCode = '') {
+    setAudienceMode(true);
+    setIsAudienceOrganizer(true);
+    setAudienceMissionIndex(builtInMissions.findIndex((item) => item.id === mission.id));
+    setMissionCarryover(null);
+    setAudienceSessionId(sessionId || '');
+    setAudienceOrganizerCode(organizerCode);
+    setActiveMission(mission);
+    setShowAudience(false);
+    setScreen('audienceOrganizer');
   }
 
-  async function saveFinalResult(resultRun) {
-    const response = await fetch('/api/results', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        checkInId: resultRun.participant.checkInId,
-        sessionId: resultRun.participant.sessionId,
-        scores: resultRun.scores,
-        score: resultRun.accuracyScore,
-        elapsedMs: resultRun.elapsedMs,
-        scenarioIds: resultRun.scenarioIds,
-        history: resultRun.history,
-        decisionCount: resultRun.history.length,
-      }),
-    });
-    const body = await response.json();
-    if (!response.ok) throw new Error(body.error || 'Impossible d’enregistrer le résultat.');
-  }
-
-  function saveParticipantProgress(progressRun) {
-    if (!progressRun.participant) return Promise.resolve();
-    const request = progressSaveQueue.current.then(async () => {
-      const startedAtMs = Date.parse(progressRun.startedAt);
-      const elapsedMs = Number.isFinite(startedAtMs)
-        ? Math.max(0, Date.parse(getCurrentRunTime(progressRun)) - startedAtMs)
-        : 0;
-      const response = await fetch('/api/progress', {
+  async function joinAudience(event) {
+    event.preventDefault();
+    const displayName = audienceDisplayName.trim();
+    if (displayName.length < 3) {
+      setAudienceJoinError('Votre pseudo doit contenir au moins 3 caractères.');
+      return;
+    }
+    setAudienceJoining(true);
+    setAudienceJoinError('');
+    const participantId = window.crypto?.randomUUID?.() || `aud-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    try {
+      const response = await fetch('/api/audience', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          checkInId: progressRun.participant.checkInId,
-          sessionId: progressRun.participant.sessionId,
-          scores: progressRun.scores,
-          score: progressRun.accuracyScore,
-          elapsedMs,
-          scenarioIds: progressRun.scenarioIds,
-          history: progressRun.history,
-          decisionCount: progressRun.history.length,
+          action: 'join',
+          sessionId: audienceSessionId,
+          participantId,
+          displayName,
         }),
       });
       const body = await response.json();
-      if (!response.ok) throw new Error(body.error || 'Impossible d’enregistrer la progression.');
-    });
-    progressSaveQueue.current = request.catch(() => {});
-    return request.catch((error) => {
-      console.error('Impossible d’enregistrer la progression.', error);
-      setNotice(`Progression non enregistrée : ${error.message}`);
-      throw error;
-    });
+      if (!response.ok) throw new Error(body.error || 'Impossible de rejoindre la session.');
+      setAudienceParticipantId(participantId);
+      setAudienceWaitingMode('start');
+      setScreen('audienceWaiting');
+    } catch (error) {
+      setAudienceJoinError(error.message);
+    } finally {
+      setAudienceJoining(false);
+    }
   }
 
-  function startParticipantRun(participant, activeSession) {
-    const registeredParticipant = { ...participant, sessionId: activeSession.id };
-    window.history.replaceState(null, '', window.location.pathname);
-    setSession({
-      screen: 'simulation',
-      run: createRun(
-        defaultScenarios,
-        registeredParticipant,
-        activeSession.startedAt,
-        Date.parse(activeSession.serverNow) - Date.now(),
-      ),
-    });
+  async function startNextAudienceMission() {
+    if (!audienceSessionId || !audienceParticipantId) {
+      setNotice('La session ou le participant est introuvable. Rejoignez de nouveau avec le QR code.');
+      return;
+    }
+    try {
+      const response = await fetch('/api/audience', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          action: 'ready-next',
+          sessionId: audienceSessionId,
+          participantId: audienceParticipantId,
+          missionIndex: audienceMissionIndex,
+        }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || 'Impossible de confirmer votre présence pour la suite.');
+      setAudienceWaitingMode('next');
+      setScreen('audienceWaiting');
+    } catch (error) {
+      setNotice(error.message);
+    }
+  }
+
+  async function finishMission(result) {
+    if (audienceSessionId && audienceParticipantId) {
+      try {
+        const response = await fetch('/api/audience', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            action: 'complete',
+            sessionId: audienceSessionId,
+            participantId: audienceParticipantId,
+            missionIndex: audienceMissionIndex,
+            carryover: result.carryover,
+          }),
+        });
+        const body = await response.json();
+        if (!response.ok) {
+          throw new Error(body.error || 'Impossible d’enregistrer la fin de mission.');
+        }
+      } catch (error) {
+        setNotice(error.message);
+        return;
+      }
+    }
+    const record = {
+      missionId: activeMission.id,
+      score: result.score,
+      resolvedSeconds: result.resolvedSeconds,
+      completedAt: result.completedAt,
+    };
+    setLastResult(result);
+    setScoreHistory((current) => [...current, record].slice(-100));
+    if (result.carryover) setMissionCarryover(result.carryover);
+    setScreen('debrief');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
   function returnToCatalog() {
-    setSession({ screen: 'catalog', run: null });
-    setActiveTab('catalog');
-    if (new URLSearchParams(window.location.search).has('checkin')) {
-      window.history.replaceState(null, '', window.location.pathname);
-    }
+    setScreen('catalog');
+    setLastResult(null);
+    setAudienceMode(false);
+    setIsAudienceOrganizer(false);
+    setAudienceWaitingMode('start');
+    setAudienceMissionIndex(0);
+    setMissionCarryover(null);
+    setAudienceSessionId('');
+    setAudienceParticipantId('');
+    setAudienceOrganizerCode('');
+    const url = new URL(window.location.href);
+    url.searchParams.delete('mission');
+    url.searchParams.delete('audienceSession');
+    window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
-  function confirmSimulationExit() {
-    if (window.confirm('Quitter le quiz ? La progression actuelle sera perdue.')) {
-      returnToCatalog();
-    }
+  function saveCustomMission(mission) {
+    setCustomMissions((current) => [...current, mission]);
+    setShowCustomForm(false);
+    setNotice('Mission enregistrée localement. Elle est disponible dans ce navigateur.');
   }
 
-  async function finishScenario(completedRun) {
-    const startedAtMs = Date.parse(completedRun.startedAt);
-    const elapsedMs = Number.isFinite(startedAtMs)
-      ? Math.max(0, Date.parse(getCurrentRunTime(completedRun)) - startedAtMs)
-      : 0;
-    const resultRun = { ...completedRun, elapsedMs };
-    const nextScenarioId = completedRun.scenarioIds[completedRun.scenarioIndex + 1];
-    const nextScenario = scenarios.find((scenario) => scenario.id === nextScenarioId);
-    if (nextScenario) {
-      setSession({
-        screen: 'simulation',
-        run: {
-          ...completedRun,
-          scenarioId: nextScenario.id,
-          scenarioIndex: completedRun.scenarioIndex + 1,
-          stepId: nextScenario.steps[0].id,
-          stepStartedAt: getCurrentRunTime(completedRun),
-          pendingNext: null,
-          pendingRecovery: null,
-          recovery: null,
-          pendingOptionId: null,
-          pendingReflection: '',
-        },
-      });
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      return;
-    }
-
-    let resultSaved = !completedRun.participant;
-    if (completedRun.participant) {
-      try {
-        await saveFinalResult(resultRun);
-        resultSaved = true;
-      } catch (error) {
-        console.error('Impossible d’enregistrer le résultat de la session.', error);
-        setNotice(`Résultat non enregistré : ${error.message}`);
-      }
-    }
-    setSession({
-      screen: completedRun.participant ? 'waiting' : 'results',
-      run: { ...resultRun, resultSaved },
-    });
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  }
-
-  async function retryFinalResult(resultRun) {
-    try {
-      await saveFinalResult(resultRun);
-      setNotice('');
-      setSession((current) => current.screen === 'waiting'
-        ? { ...current, run: { ...current.run, resultSaved: true } }
-        : current);
-    } catch (error) {
-      setNotice(`Résultat non enregistré : ${error.message}`);
-      throw error;
-    }
-  }
-
-  function replay() {
-    startGroupCheckIn();
-  }
-
-  function addScenario(scenario) {
-    if (!organizerAuthorized) {
-      setNotice('La création de scénarios est réservée à l’organisateur.');
-      return;
-    }
-    setCustomScenarios((current) => [...current.filter((item) => item.id !== scenario.id && item.title !== scenario.title), scenario]);
-    setNotice('');
-  }
-
-  function deleteScenario(id) {
-    if (!organizerAuthorized) {
-      setNotice('La modification de scénarios est réservée à l’organisateur.');
-      return;
-    }
-    setCustomScenarios((current) => current.filter((scenario) => scenario.id !== id));
-    setNotice('');
-  }
-
-  function handleOrganizerAuthorizationChange(authorized) {
-    setOrganizerAuthorized(authorized);
-    if (!authorized) setActiveTab('catalog');
-  }
+  const averageScore = scoreHistory.length
+    ? Math.round(scoreHistory.reduce((total, record) => total + record.score, 0) / scoreHistory.length)
+    : null;
+  const selectedAudienceMission = availableMissions.find((mission) => mission.id === audienceMissionId) || availableMissions[0];
 
   return (
     <div className="app-shell">
       <header className="site-header">
-        <a className="brand" href="#" onClick={(event) => {
-          event.preventDefault();
-          if (screen === 'simulation') confirmSimulationExit();
-          else if (screen !== 'waiting') returnToCatalog();
-        }}>
-          <IconMark /><span>DECISION<span className="brand-light">LAB</span></span><span className="brand-version">SIM / 01</span>
-        </a>
-        {screen === 'simulation' || screen === 'waiting' ? (
-          <div className="main-nav simulation-nav" aria-label="Navigation principale">
-            {screen === 'waiting' ? 'ATTENTE DU GROUPE' : 'QUIZ EN COURS'}
-          </div>
-        ) : (
-          <nav className="main-nav" aria-label="Navigation principale">
-            <button className={activeTab === 'catalog' ? 'nav-item active' : 'nav-item'} onClick={() => { returnToCatalog(); setActiveTab('catalog'); }}>Scénarios</button>
-            {organizerAuthorized && screen === 'catalog' && <button className={activeTab === 'builder' ? 'nav-item active' : 'nav-item'} onClick={() => { setSession({ screen: 'catalog', run: null }); setActiveTab('builder'); }}>Créateur de scénario</button>}
-          </nav>
-        )}
-        <div className="header-status"><span className="live-dot" /> SUIVI INDIVIDUEL</div>
+        <button type="button" className="brand" onClick={returnToCatalog} aria-label="NetResilience — accueil">
+          <Mark /><span className="brand-name">NET<span>RESILIENCE</span></span><span className="brand-divider" /><span className="brand-sub">WAR ROOM</span>
+        </button>
+        <nav className="main-nav" aria-label="Navigation principale">
+          <button type="button" className={screen === 'catalog' ? 'nav-active' : ''} onClick={returnToCatalog}>Missions</button>
+          <span className="nav-separator">/</span><span>TABLETOP EXERCISE</span>
+        </nav>
+        <div className="header-right">
+          <button type="button" className="audience-header" onClick={() => setShowAudience(true)}><span>▦</span> Mode Audience</button>
+          <span className="header-online"><i /> LOCAL / ONLINE</span>
+        </div>
       </header>
 
-      {notice && <div className="storage-notice" role="alert">{notice}<button onClick={() => setNotice('')} aria-label="Fermer">×</button></div>}
+      {notice && <div className="notice-banner" role="status">{notice}<button type="button" onClick={() => setNotice('')} aria-label="Fermer">×</button></div>}
 
-      <div className="page-content">
-        {activeTab === 'builder' && organizerAuthorized ? (
-          <ScenarioBuilder scenarios={scenarios} onAddScenario={addScenario} onDeleteScenario={deleteScenario} onError={setNotice} />
-        ) : screen === 'checkin' ? (
-          <CheckIn
-            scenarioCount={defaultScenarios.length}
-            questionCount={getTotalQuestionCount(defaultScenarios)}
-            onRegister={registerParticipant}
-            onStart={startParticipantRun}
-            onCancel={returnToCatalog}
-            onOrganizerAuthorizationChange={handleOrganizerAuthorizationChange}
-          />
-        ) : screen === 'simulation' && activeScenario && run ? (
-          <Simulator
-            key={`${activeScenario.id}-${run.scenarioIndex}`}
-            scenario={activeScenario}
-            run={run}
-            onRunChange={(nextRun) => setSession((current) => ({ ...current, run: nextRun }))}
-            onProgress={saveParticipantProgress}
-            onFinish={(completedRun) => finishScenario(completedRun || run)}
-            onExit={confirmSimulationExit}
-          />
-        ) : screen === 'waiting' && run ? (
-          <GroupWaitingRoom
-            run={run}
-            onComplete={() => setSession((current) => current.screen === 'waiting'
-              ? { screen: 'results', run: current.run }
-              : current)}
-            onRetryResult={retryFinalResult}
-          />
-        ) : screen === 'results' && resultScenarios.length > 0 && run ? (
-          <ResultSummary
-            scenarios={resultScenarios}
-            run={run}
-            onReplay={replay}
-            onCatalog={returnToCatalog}
-          />
-        ) : (
-          <>
-            <section className="hero-section">
-              <div className="hero-copy">
-                <div className="eyebrow"><span className="live-dot" /> CENTRE DE SIMULATION DÉCISIONNELLE</div>
-                <h1>La décision juste<br />se <span>prépare.</span></h1>
-                <p>Des situations critiques. Des choix qui comptent. Entraînez votre jugement opérationnel dans un environnement sans risque.</p>
-                <div className="hero-actions">
-                  <button className="button button-primary" onClick={startGroupCheckIn}>Démarrer les scénarios <span>→</span></button>
-                  <a className="button button-secondary" href="#scenarios">Explorer le catalogue <span>↓</span></a>
+      {(screen === 'audienceJoin' || screen === 'audienceWaiting') && (
+        <main className="audience-checkin-view">
+          <section className="audience-checkin-card">
+            {screen === 'audienceJoin' ? (
+              <>
+                <div className="eyebrow"><span className="eyebrow-mark">01</span> CHECK-IN AUDIENCE</div>
+                <h1>Choisissez votre <span>pseudo.</span></h1>
+                <p>Votre pseudo sera visible dans la salle d’attente de l’organisateur.</p>
+                <form onSubmit={joinAudience}>
+                  <label className="field">Pseudo participant
+                    <input
+                      autoComplete="nickname"
+                      maxLength={24}
+                      minLength={3}
+                      value={audienceDisplayName}
+                      onChange={(event) => setAudienceDisplayName(event.target.value)}
+                      placeholder="Ex. Alex_01"
+                      required
+                    />
+                  </label>
+                  {audienceJoinError && <p className="check-in-error" role="alert">{audienceJoinError}</p>}
+                  <button className="button button-primary" disabled={audienceJoining} type="submit">
+                    {audienceJoining ? 'Inscription…' : 'Rejoindre la salle d’attente'} <span>→</span>
+                  </button>
+                </form>
+              </>
+            ) : (
+              <>
+                <div className="eyebrow"><span className="eyebrow-mark">02</span> SALLE D’ATTENTE</div>
+                <h1>Bienvenue, <span>{audienceDisplayName}.</span></h1>
+                <div className="waiting-message" role="status">
+                  <span className="live-dot" />
+                  <div>
+                    <strong>{audienceWaitingMode === 'next' ? 'Vous êtes prêt pour la suite.' : 'Inscription confirmée'}</strong>
+                    <p>{audienceWaitingMode === 'next'
+                      ? 'Vous resterez ici jusqu’à ce que tous les participants soient prêts. La mission suivante démarrera alors pour le groupe.'
+                      : 'Le parcours démarrera automatiquement quand l’organisateur donnera le départ.'}</p>
+                  </div>
                 </div>
-                <span className="hero-caption">QR CHECK-IN · SUIVI 0–100 % · RAPPORT PERSONNALISÉ</span>
-              </div>
-              <div className="hero-console" aria-label="Aperçu du tableau de bord DecisionLab">
-                <div className="console-top"><span><i /> LIVE SIMULATION</span><span>SYS / DL-001</span></div>
-                <div className="console-body">
-                  <div className="console-kicker">INDICATEURS DE DÉCISION</div>
-                  <div className="console-line"><span>SÉCURITÉ / CONTRÔLE</span><strong>82<span>%</span></strong></div><div className="console-meter"><i className="cyan-fill" style={{ width: '82%' }} /></div>
-                  <div className="console-line"><span>DISPONIBILITÉ</span><strong>67<span>%</span></strong></div><div className="console-meter"><i className="green-fill" style={{ width: '67%' }} /></div>
-                  <div className="console-line"><span>RIGUEUR LOGIQUE</span><strong>91<span>%</span></strong></div><div className="console-meter"><i className="amber-fill" style={{ width: '91%' }} /></div>
-                  <div className="console-event"><span>▸</span> ARBITRAGE EN COURS <span className="console-time">00:42</span></div>
-                </div>
-                <div className="console-bottom"><span>DECISION ENGINE</span><span>● NOMINAL</span></div>
-              </div>
-              <div className="hero-grid-line" />
-            </section>
+              </>
+            )}
+          </section>
+        </main>
+      )}
 
-            <section className="catalog-section" id="scenarios">
-              <div className="catalog-heading">
-                <div><div className="eyebrow"><span className="eyebrow-mark">01</span> PARCOURS D’ENTRAÎNEMENT</div><h2>Choisissez votre <span>mise en situation.</span></h2></div>
-                <p>Le parcours enchaîne {defaultScenarios.length} scénarios, suit votre progression et prépare un bilan personnalisé à la fin.</p>
-              </div>
-              <div className="scenario-grid">
-                {scenarios.map((scenario, index) => <ScenarioCard key={scenario.id} scenario={scenario} index={index} />)}
-              </div>
-            </section>
+      {screen === 'audienceOrganizer' && audienceSessionId && (
+        <AudienceOrganizerRoom sessionId={audienceSessionId} onClose={returnToCatalog} />
+      )}
 
-            <section className="method-strip">
-              <div><span className="method-number">01</span><p><strong>Évaluez les signaux</strong><br />Séparez faits établis et hypothèses.</p></div>
-              <span className="method-connector">→</span>
-              <div><span className="method-number">02</span><p><strong>Arbitrez sous contrainte</strong><br />Chaque décision fait évoluer trois jauges.</p></div>
-              <span className="method-connector">→</span>
-              <div><span className="method-number">03</span><p><strong>Apprenez du débrief</strong><br />Comparez vos choix au chemin recommandé.</p></div>
-            </section>
-          </>
-        )}
-      </div>
+      {screen === 'warroom' && activeMission && (
+        <WarRoom
+          key={activeMission.id}
+          mission={activeMission}
+          initialState={audienceMode ? missionCarryover : null}
+          participantName={audienceDisplayName}
+          onFinish={finishMission}
+          onExit={returnToCatalog}
+          onAudience={() => { setAudienceMissionId(activeMission.id); setShowAudience(true); }}
+        />
+      )}
 
-      <footer className="site-footer"><span><IconMark /> DECISIONLAB <span className="footer-muted">— SIMULATEUR DE RAISONNEMENT OPÉRATIONNEL</span></span><span>QR CHECK-IN · RAPPORT PERSONNALISÉ</span></footer>
+      {screen === 'debrief' && activeMission && lastResult && (
+        <DebriefReport
+          mission={activeMission}
+          result={lastResult}
+          score={lastResult.score}
+          onReplay={() => startMission(activeMission)}
+          onCatalog={returnToCatalog}
+          onAudience={() => { setAudienceMissionId(activeMission.id); setShowAudience(true); }}
+          onNextMission={audienceMode ? startNextAudienceMission : null}
+          hasNextMission={audienceMode && audienceMissionIndex < builtInMissions.length - 1}
+        />
+      )}
+
+      {screen === 'catalog' && (
+        <main className="catalog-page page-shell">
+          <section className="hero-section">
+            <div className="hero-copy">
+              <div className="eyebrow"><span className="hero-pulse" /> SIMULATEUR D’INVESTIGATION & CRITICAL THINKING</div>
+              <h1>La résilience<br />se <span>décide</span> sous pression.</h1>
+              <p>Entrez dans la salle de crise. Corrélez des journaux bruts, inspectez la topologie et choisissez une séquence de réponse — sans risquer un réseau réel.</p>
+              <div className="hero-actions"><a className="primary-button" href="#missions">Explorer les missions <span>↓</span></a><button type="button" className="secondary-button" onClick={() => setShowAudience(true)}>Mode Audience <span>▦</span></button></div>
+              <div className="hero-footnote"><span>CLIENT-ONLY</span><i /> AUCUN BACKEND REQUIS <i /> PROGRESSION LOCALE</div>
+            </div>
+            <div className="hero-console">
+              <div className="console-top"><span><i /> WAR ROOM / LIVE PREVIEW</span><span>NR-22301</span></div>
+              <div className="console-network">
+                <div className="console-node console-endpoint"><span>01</span><strong>ENDPOINT</strong><small>802.1X / EAP</small></div>
+                <div className="console-connector"><i /></div>
+                <div className="console-node console-switch"><span>02</span><strong>SW-NAC-01</strong><small>VLAN 11 / 99 / 666</small></div>
+                <div className="console-connector"><i /></div>
+                <div className="console-node console-radius"><span>03</span><strong>RADIUS</strong><small>PRIMARY / LOCAL</small></div>
+              </div>
+              <div className="console-readings"><div><span>RTO TARGET</span><strong>&lt; 60<small> SEC</small></strong></div><div><span>RPO</span><strong>0<small> LOSS</small></strong></div><div><span>SCENARIOS</span><strong>03</strong></div></div>
+              <div className="console-footer"><span>SIMULATION ENGINE</span><span><i /> READY</span></div>
+            </div>
+          </section>
+
+          <section className="mission-section" id="missions">
+            <div className="section-heading">
+              <div><span className="section-kicker"><span className="heading-index">01</span> MISSIONS D’INVESTIGATION</span><h2>Trois incidents.<br /><span>Pas de réponse évidente.</span></h2></div>
+              <div className="section-aside"><p>Les journaux contiennent du signal et du bruit. Votre rôle : diagnostiquer avant d’agir, puis assumer les effets de bord.</p>{averageScore !== null && <span className="progress-summary">SCORE MOYEN <strong>{averageScore}%</strong> · {scoreHistory.length} mission{scoreHistory.length > 1 ? 's' : ''} terminée{scoreHistory.length > 1 ? 's' : ''}</span>}</div>
+            </div>
+            <div className="mission-grid">
+              {availableMissions.map((mission, index) => (
+                <MissionCard
+                  key={mission.id}
+                  mission={mission}
+                  index={index}
+                  history={scoreHistory}
+                  onStart={(selectedMission) => {
+                    setAudienceMode(false);
+                    setMissionCarryover(null);
+                    startMission(selectedMission);
+                  }}
+                />
+              ))}
+            </div>
+            {showCustomForm ? (
+              <CustomMissionForm onSave={saveCustomMission} onCancel={() => setShowCustomForm(false)} />
+            ) : (
+              <button type="button" className="create-mission-button" onClick={() => setShowCustomForm(true)}><span>＋</span> Créer une mission personnalisée <small>ENREGISTRÉE LOCALEMENT</small></button>
+            )}
+          </section>
+
+          <section className="method-strip">
+            <div><span>01</span><p><strong>Investiguez</strong><br />Séparez preuve, bruit et hypothèse.</p></div><i>→</i>
+            <div><span>02</span><p><strong>Arbitrez</strong><br />Comparez continuité et exposition.</p></div><i>→</i>
+            <div><span>03</span><p><strong>Débriefez</strong><br />Identifiez les biais et les effets domino.</p></div>
+          </section>
+        </main>
+      )}
+
+      <footer className="site-footer"><span><Mark /> NETRESILIENCE <span className="footer-muted">— SIMULATEUR CYBER DE CONTINUITÉ & CRITICAL THINKING</span></span><span>LOCAL-FIRST · ISO 22301 · TABLETOP / 01</span></footer>
+
+      {showAudience && (
+        <AudienceModal
+          missions={availableMissions}
+          selectedId={selectedAudienceMission?.id}
+          onSelect={setAudienceMissionId}
+          onClose={() => setShowAudience(false)}
+          onLaunch={startAudienceMission}
+        />
+      )}
     </div>
   );
 }
