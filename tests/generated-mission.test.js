@@ -130,3 +130,54 @@ test('la génération IA transforme et valide une mission jouable sans exposer l
     globalThis.fetch = previousFetch;
   }
 });
+
+test('la génération IA corrige automatiquement une première réponse invalide', async () => {
+  const previousOrganizerCode = process.env.ORGANIZER_CODE;
+  const previousGroqKey = process.env.GROQ_API_KEY;
+  const previousFetch = globalThis.fetch;
+  let requestCount = 0;
+  process.env.ORGANIZER_CODE = 'organizer-test-code';
+  process.env.GROQ_API_KEY = 'groq-test-key';
+  globalThis.fetch = async (url, options) => {
+    requestCount += 1;
+    const requestBody = JSON.parse(options.body);
+    if (requestCount === 1) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: JSON.stringify({ title: 'Mission incomplète' }) } }] }),
+      };
+    }
+    assert.equal(requestBody.messages[2].role, 'assistant');
+    assert.equal(requestBody.messages[3].role, 'user');
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ choices: [{ message: { content: JSON.stringify(validGeneratedMission()) } }] }),
+    };
+  };
+
+  try {
+    const response = createResponse();
+    await generateMissionHandler({
+      method: 'POST',
+      headers: { 'x-organizer-code': 'organizer-test-code' },
+      body: {
+        profile: 'Administrateur réseau débutant',
+        needs: 'Apprendre à gérer une panne du service RADIUS.',
+        context: '',
+        difficulty: 'Débutant',
+      },
+    }, response);
+
+    assert.equal(requestCount, 2);
+    assert.equal(response.statusCode, 200);
+    assert.equal(getCustomMissionValidationError(response.body.mission), null);
+  } finally {
+    if (previousOrganizerCode === undefined) delete process.env.ORGANIZER_CODE;
+    else process.env.ORGANIZER_CODE = previousOrganizerCode;
+    if (previousGroqKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = previousGroqKey;
+    globalThis.fetch = previousFetch;
+  }
+});
