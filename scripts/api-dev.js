@@ -9,6 +9,7 @@ import progressHandler from '../api/progress.js';
 import progressSummaryHandler from '../api/progress-summary.js';
 import reportHandler from '../api/report.js';
 import audienceHandler from '../api/audience.js';
+import generateMissionHandler from '../api/generate-mission.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const localEnv = path.join(root, '.env.local');
@@ -25,8 +26,9 @@ const routes = new Map([
   ['/api/progress-summary', progressSummaryHandler],
   ['/api/report', reportHandler],
   ['/api/audience', audienceHandler],
+  ['/api/generate-mission', generateMissionHandler],
 ]);
-const maximumBodyBytes = 16 * 1024;
+const maximumBodyBytes = 256 * 1024;
 
 function responseAdapter(response) {
   return {

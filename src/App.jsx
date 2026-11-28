@@ -39,7 +39,7 @@ function MissionCard({ mission, index, history, onStart }) {
   );
 }
 
-function AudienceModal({ missions, selectedId, onSelect, onClose, onLaunch }) {
+function AudienceModal({ missions, customMissions = [], onClose, onLaunch }) {
   const [qrData, setQrData] = useState('');
   const [linkStatus, setLinkStatus] = useState('');
   const [organizerCode, setOrganizerCode] = useState(
@@ -52,7 +52,9 @@ function AudienceModal({ missions, selectedId, onSelect, onClose, onLaunch }) {
   const [sessionError, setSessionError] = useState('');
   const [participants, setParticipants] = useState([]);
   const [isStarting, setIsStarting] = useState(false);
+  const [selectedCustomMissionIds, setSelectedCustomMissionIds] = useState([]);
   const selected = missions.find((mission) => mission.id === builtInMissions[0].id) || missions[0];
+  const selectedCustomMissions = customMissions.filter((mission) => selectedCustomMissionIds.includes(mission.id));
   const shareUrl = useMemo(() => {
     const url = new URL(window.location.href);
     url.search = '';
@@ -118,7 +120,7 @@ function AudienceModal({ missions, selectedId, onSelect, onClose, onLaunch }) {
           'content-type': 'application/json',
           'x-organizer-code': organizerCode,
         },
-        body: JSON.stringify({ action: 'create' }),
+        body: JSON.stringify({ action: 'create', customMissions: selectedCustomMissions }),
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || 'Impossible de créer la session audience.');
@@ -146,7 +148,7 @@ function AudienceModal({ missions, selectedId, onSelect, onClose, onLaunch }) {
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || 'Impossible de démarrer le parcours.');
-      onLaunch(builtInMissions[0], sessionId, organizerCode);
+      onLaunch(builtInMissions[0], sessionId, organizerCode, selectedCustomMissions);
     } catch (error) {
       setSessionError(error.message);
     } finally {
@@ -168,6 +170,32 @@ function AudienceModal({ missions, selectedId, onSelect, onClose, onLaunch }) {
           placeholder="Code configuré dans Vercel"
           autoComplete="current-password"
         />
+        {customMissions.length > 0 && (
+          <fieldset className="audience-custom-missions">
+            <legend>MISSIONS PERSONNALISÉES À AJOUTER APRÈS LE PARCOURS PRINCIPAL</legend>
+            <p>Les trois missions de base restent en premier. Sélectionne jusqu’à cinq missions supplémentaires avant de créer la salle.</p>
+            {customMissions.map((mission) => (
+              <label key={mission.id}>
+                <input
+                  type="checkbox"
+                  checked={selectedCustomMissionIds.includes(mission.id)}
+                  disabled={Boolean(sessionId)}
+                  onChange={(event) => {
+                    if (event.target.checked && selectedCustomMissionIds.length >= 5) {
+                      setSessionError('Une salle Audience peut contenir au maximum cinq missions supplémentaires.');
+                      return;
+                    }
+                    setSessionError('');
+                    setSelectedCustomMissionIds((current) => event.target.checked
+                      ? [...current, mission.id]
+                      : current.filter((id) => id !== mission.id));
+                  }}
+                />
+                <span><strong>{mission.title}</strong><small>{mission.difficulty} · {mission.stages.length} étape(s)</small></span>
+              </label>
+            ))}
+          </fieldset>
+        )}
         {sessionError && <p className="form-error" role="alert">{sessionError}</p>}
         <div className="audience-share">
           <div className="qr-frame">{qrData ? <img src={qrData} alt={`QR code pour ${selected?.title}`} /> : <span>Génération du QR…</span>}</div>
@@ -200,9 +228,45 @@ function AudienceModal({ missions, selectedId, onSelect, onClose, onLaunch }) {
 
 function CustomMissionForm({ onSave, onCancel }) {
   const [form, setForm] = useState({ title: '', situation: '', objective: '' });
+  const [brief, setBrief] = useState({
+    profile: '',
+    needs: '',
+    context: '',
+    difficulty: 'Intermédiaire',
+  });
+  const [organizerCode, setOrganizerCode] = useState(
+    window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+      ? '123456789'
+      : '',
+  );
+  const [generatedMission, setGeneratedMission] = useState(null);
+  const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState('');
 
-  function submit(event) {
+  async function generateMission() {
+    setIsGenerating(true);
+    setError('');
+    setGeneratedMission(null);
+    try {
+      const response = await fetch('/api/generate-mission', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-organizer-code': organizerCode,
+        },
+        body: JSON.stringify(brief),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || 'Impossible de générer la mission.');
+      setGeneratedMission(body.mission);
+    } catch (generationError) {
+      setError(generationError.message || 'Impossible de contacter le service IA.');
+    } finally {
+      setIsGenerating(false);
+    }
+  }
+
+  function submitManualMission(event) {
     event.preventDefault();
     try {
       onSave(createCustomMission(form));
@@ -213,14 +277,50 @@ function CustomMissionForm({ onSave, onCancel }) {
   }
 
   return (
-    <form className="custom-mission-form" onSubmit={submit}>
-      <div><span className="section-kicker">ÉDITEUR LOCAL</span><h3>Créer une mission d’exercice</h3><p>La mission est enregistrée uniquement dans ce navigateur. Elle suit un scénario générique de diagnostic et de réponse proportionnée.</p></div>
-      <label>Titre<input maxLength="90" value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} placeholder="Ex. Perte de connectivité sur un site distant" required /></label>
-      <label>Situation<input maxLength="240" value={form.situation} onChange={(event) => setForm({ ...form, situation: event.target.value })} placeholder="Décrivez les symptômes observés et le contexte" required /></label>
-      <label>Objectif<input maxLength="180" value={form.objective} onChange={(event) => setForm({ ...form, objective: event.target.value })} placeholder="Quelle capacité souhaitez-vous entraîner ?" required /></label>
+    <section className="custom-mission-form">
+      <div className="custom-mission-form-head"><span className="section-kicker">CRÉATEUR DE MISSIONS</span><h3>Adapter un exercice aux besoins du groupe</h3><p>Décris le profil et les compétences à travailler. L’IA prépare une mission jouable à vérifier avant de l’ajouter. N’entre aucun secret ni donnée réelle.</p></div>
+      <div className="ai-mission-fields">
+        <label>Profil ou rôle<input maxLength="120" value={brief.profile} onChange={(event) => setBrief({ ...brief, profile: event.target.value })} placeholder="Ex. technicien réseau débutant" /></label>
+        <label>Difficulté
+          <select value={brief.difficulty} onChange={(event) => setBrief({ ...brief, difficulty: event.target.value })}>
+            {['Débutant', 'Intermédiaire', 'Avancé', 'Expert'].map((level) => <option key={level}>{level}</option>)}
+          </select>
+        </label>
+        <label className="ai-mission-wide">Besoin d’apprentissage<textarea maxLength={700} rows={3} value={brief.needs} onChange={(event) => setBrief({ ...brief, needs: event.target.value })} placeholder="Ex. apprendre à diagnostiquer une panne RADIUS sans interrompre les sessions actives" /></label>
+        <label className="ai-mission-wide">Contexte et contraintes facultatifs<textarea maxLength={700} rows={2} value={brief.context} onChange={(event) => setBrief({ ...brief, context: event.target.value })} placeholder="Ex. réseau multi-sites, fenêtre de maintenance courte, équipe de deux personnes" /></label>
+        <label className="ai-mission-wide">Code organisateur privé<input type="password" autoComplete="current-password" maxLength={120} value={organizerCode} onChange={(event) => setOrganizerCode(event.target.value)} placeholder="Code ORGANIZER_CODE configuré dans Vercel" /></label>
+      </div>
+      <div className="custom-form-actions">
+        <button type="button" className="secondary-button" onClick={onCancel}>Annuler</button>
+        <button type="button" className="primary-button" disabled={isGenerating || !organizerCode || brief.profile.trim().length < 2 || brief.needs.trim().length < 10} onClick={generateMission}>
+          {isGenerating ? 'Génération en cours…' : generatedMission ? 'Générer une autre proposition' : 'Générer avec l’IA'}
+        </button>
+      </div>
       {error && <p className="form-error" role="alert">{error}</p>}
-      <div className="custom-form-actions"><button type="button" className="secondary-button" onClick={onCancel}>Annuler</button><button type="submit" className="primary-button">Enregistrer la mission</button></div>
-    </form>
+      {generatedMission && (
+        <article className="ai-mission-preview">
+          <div className="ai-mission-preview-head"><span className="section-kicker">APERÇU · {generatedMission.difficulty}</span><h4>{generatedMission.title}</h4></div>
+          <p>{generatedMission.situation}</p>
+          <p><strong>Objectif :</strong> {generatedMission.objective}</p>
+          <div className="ai-mission-preview-steps">
+            <section><strong>Diagnostic</strong>{generatedMission.hypotheses.map((hypothesis) => <span key={hypothesis.id}>{hypothesis.label}{hypothesis.correct ? ' · Référence' : ''}</span>)}</section>
+            {generatedMission.stages.map((stage, index) => (
+              <section key={stage.prompt}><strong>Décision {index + 1} · {stage.prompt}</strong>{stage.actions.map((action) => <span key={action.id}>{action.label}{action.correct ? ' · Référence' : ''}</span>)}</section>
+            ))}
+          </div>
+          <button type="button" className="primary-button" onClick={() => onSave(generatedMission)}>Ajouter à mes missions</button>
+        </article>
+      )}
+      <details className="manual-mission-details">
+        <summary>Ou créer une mission simple sans IA</summary>
+        <form className="manual-mission-form" onSubmit={submitManualMission}>
+          <label>Titre<input maxLength={90} value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} placeholder="Ex. Perte de connectivité sur un site distant" required /></label>
+          <label>Situation<input maxLength={240} value={form.situation} onChange={(event) => setForm({ ...form, situation: event.target.value })} placeholder="Décris les symptômes observés et le contexte" required /></label>
+          <label>Objectif<input maxLength={180} value={form.objective} onChange={(event) => setForm({ ...form, objective: event.target.value })} placeholder="Quelle capacité souhaitez-vous entraîner ?" required /></label>
+          <button type="submit" className="secondary-button">Enregistrer la mission simple</button>
+        </form>
+      </details>
+    </section>
   );
 }
 
@@ -253,11 +353,12 @@ function AudienceOrganizerRoom({ sessionId, onClose }) {
 
   const session = room?.session;
   const missionIndex = session?.mission_index ?? 0;
-  const mission = builtInMissions[missionIndex];
+  const sessionMissions = [...builtInMissions, ...(session?.custom_missions || [])];
+  const mission = sessionMissions[missionIndex];
   const participants = room?.participants || [];
   const readyCount = participants.filter((participant) =>
     Array.isArray(participant.ready_missions) && participant.ready_missions.includes(missionIndex)).length;
-  const hasNextMission = session?.status === 'running' && missionIndex + 1 < builtInMissions.length;
+  const hasNextMission = session?.status === 'running' && missionIndex + 1 < sessionMissions.length;
 
   function getParticipantStatus(participant) {
     if (session?.status === 'completed') return 'Parcours terminé';
@@ -331,13 +432,13 @@ export default function App() {
   const [activeMission, setActiveMission] = useState(null);
   const [lastResult, setLastResult] = useState(null);
   const [showAudience, setShowAudience] = useState(false);
-  const [audienceMissionId, setAudienceMissionId] = useState(builtInMissions[0].id);
   const [showCustomForm, setShowCustomForm] = useState(false);
   const [notice, setNotice] = useState('');
   const [audienceMode, setAudienceMode] = useState(false);
   const [isAudienceOrganizer, setIsAudienceOrganizer] = useState(false);
   const [audienceWaitingMode, setAudienceWaitingMode] = useState('start');
   const [audienceMissionIndex, setAudienceMissionIndex] = useState(0);
+  const [audienceCustomMissions, setAudienceCustomMissions] = useState([]);
   const [missionCarryover, setMissionCarryover] = useState(null);
   const [audienceSessionId, setAudienceSessionId] = useState('');
   const [audienceParticipantId, setAudienceParticipantId] = useState('');
@@ -403,9 +504,11 @@ export default function App() {
           return;
         }
         if (body.session.status === 'running' && audienceParticipantId && body.session.mission_index !== audienceMissionIndex) {
-          const nextMission = builtInMissions[body.session.mission_index];
+          const sharedCustomMissions = Array.isArray(body.session.custom_missions) ? body.session.custom_missions : [];
+          const nextMission = [...builtInMissions, ...sharedCustomMissions][body.session.mission_index];
           if (nextMission) {
             setAudienceMissionIndex(body.session.mission_index);
+            setAudienceCustomMissions(sharedCustomMissions);
             setActiveMission(nextMission);
             setLastResult(null);
             const participant = body.participants.find((item) => item.id === audienceParticipantId);
@@ -440,10 +543,11 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
-  function startAudienceMission(mission, sessionId, organizerCode = '') {
+  function startAudienceMission(mission, sessionId, organizerCode = '', customMissions = []) {
     setAudienceMode(true);
     setIsAudienceOrganizer(true);
     setAudienceMissionIndex(builtInMissions.findIndex((item) => item.id === mission.id));
+    setAudienceCustomMissions(customMissions);
     setMissionCarryover(null);
     setAudienceSessionId(sessionId || '');
     setAudienceOrganizerCode(organizerCode);
@@ -553,6 +657,7 @@ export default function App() {
     setIsAudienceOrganizer(false);
     setAudienceWaitingMode('start');
     setAudienceMissionIndex(0);
+    setAudienceCustomMissions([]);
     setMissionCarryover(null);
     setAudienceSessionId('');
     setAudienceParticipantId('');
@@ -567,14 +672,12 @@ export default function App() {
   function saveCustomMission(mission) {
     setCustomMissions((current) => [...current, mission]);
     setShowCustomForm(false);
-    setNotice('Mission enregistrée localement. Elle est disponible dans ce navigateur.');
+    setNotice('Mission ajoutée à ce navigateur. Tu peux la jouer ici ou l’ajouter à une salle Audience.');
   }
 
   const averageScore = scoreHistory.length
     ? Math.round(scoreHistory.reduce((total, record) => total + record.score, 0) / scoreHistory.length)
     : null;
-  const selectedAudienceMission = availableMissions.find((mission) => mission.id === audienceMissionId) || availableMissions[0];
-
   return (
     <div className="app-shell">
       <header className="site-header">
@@ -650,7 +753,7 @@ export default function App() {
           participantName={audienceDisplayName}
           onFinish={finishMission}
           onExit={returnToCatalog}
-          onAudience={() => { setAudienceMissionId(activeMission.id); setShowAudience(true); }}
+          onAudience={() => setShowAudience(true)}
         />
       )}
 
@@ -661,9 +764,9 @@ export default function App() {
           score={lastResult.score}
           onReplay={() => startMission(activeMission)}
           onCatalog={returnToCatalog}
-          onAudience={() => { setAudienceMissionId(activeMission.id); setShowAudience(true); }}
+          onAudience={() => setShowAudience(true)}
           onNextMission={audienceMode ? startNextAudienceMission : null}
-          hasNextMission={audienceMode && audienceMissionIndex < builtInMissions.length - 1}
+          hasNextMission={audienceMode && audienceMissionIndex < builtInMissions.length + audienceCustomMissions.length - 1}
         />
       )}
 
@@ -675,7 +778,7 @@ export default function App() {
               <h1>La résilience<br />se <span>décide</span> sous pression.</h1>
               <p>Entrez dans la salle de crise. Corrélez des journaux bruts, inspectez la topologie et choisissez une séquence de réponse — sans risquer un réseau réel.</p>
               <div className="hero-actions"><a className="primary-button" href="#missions">Explorer les missions <span>↓</span></a><button type="button" className="secondary-button" onClick={() => setShowAudience(true)}>Mode Audience <span>▦</span></button></div>
-              <div className="hero-footnote"><span>CLIENT-ONLY</span><i /> AUCUN BACKEND REQUIS <i /> PROGRESSION LOCALE</div>
+              <div className="hero-footnote"><span>PROGRESSION LOCALE</span><i /> IA PROTÉGÉE CÔTÉ SERVEUR <i /> MODE AUDIENCE</div>
             </div>
             <div className="hero-console">
               <div className="console-top"><span><i /> WAR ROOM / LIVE PREVIEW</span><span>NR-22301</span></div>
@@ -693,7 +796,7 @@ export default function App() {
 
           <section className="mission-section" id="missions">
             <div className="section-heading">
-              <div><span className="section-kicker"><span className="heading-index">01</span> MISSIONS D’INVESTIGATION</span><h2>Trois incidents.<br /><span>Pas de réponse évidente.</span></h2></div>
+              <div><span className="section-kicker"><span className="heading-index">01</span> MISSIONS D’INVESTIGATION</span><h2>Des incidents.<br /><span>Pas de réponse évidente.</span></h2></div>
               <div className="section-aside"><p>Les journaux contiennent du signal et du bruit. Votre rôle : diagnostiquer avant d’agir, puis assumer les effets de bord.</p>{averageScore !== null && <span className="progress-summary">SCORE MOYEN <strong>{averageScore}%</strong> · {scoreHistory.length} mission{scoreHistory.length > 1 ? 's' : ''} terminée{scoreHistory.length > 1 ? 's' : ''}</span>}</div>
             </div>
             <div className="mission-grid">
@@ -714,7 +817,7 @@ export default function App() {
             {showCustomForm ? (
               <CustomMissionForm onSave={saveCustomMission} onCancel={() => setShowCustomForm(false)} />
             ) : (
-              <button type="button" className="create-mission-button" onClick={() => setShowCustomForm(true)}><span>＋</span> Créer une mission personnalisée <small>ENREGISTRÉE LOCALEMENT</small></button>
+              <button type="button" className="create-mission-button" onClick={() => setShowCustomForm(true)}><span>＋</span> Créer une mission personnalisée <small>IA · LOCALE + AUDIENCE</small></button>
             )}
           </section>
 
@@ -731,8 +834,7 @@ export default function App() {
       {showAudience && (
         <AudienceModal
           missions={availableMissions}
-          selectedId={selectedAudienceMission?.id}
-          onSelect={setAudienceMissionId}
+          customMissions={customMissions}
           onClose={() => setShowAudience(false)}
           onLaunch={startAudienceMission}
         />

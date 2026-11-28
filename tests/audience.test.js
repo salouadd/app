@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import audienceHandler from '../api/audience.js';
+import { createCustomMission } from '../src/data/missions.js';
 
 async function request(method, action, sessionId, values = {}, organizerCode = '') {
   let statusCode = 200;
@@ -90,6 +91,52 @@ test('la mission suivante attend que chaque participant se déclare prêt', asyn
     }
     const finished = await request('GET', null, sessionId);
     assert.equal(finished.body.session.status, 'completed');
+  } finally {
+    if (previousUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = previousUrl;
+    if (previousKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = previousKey;
+    if (previousCode === undefined) delete process.env.ORGANIZER_CODE;
+    else process.env.ORGANIZER_CODE = previousCode;
+  }
+});
+
+test('les missions personnalisées sont partagées et prolongent le parcours Audience', async () => {
+  const previousUrl = process.env.SUPABASE_URL;
+  const previousKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const previousCode = process.env.ORGANIZER_CODE;
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  process.env.ORGANIZER_CODE = '123456789';
+
+  try {
+    const customMission = createCustomMission({
+      title: 'Panne du site distant',
+      situation: 'Le site distant ne peut plus authentifier les nouvelles connexions.',
+      objective: 'Rétablir les accès sans interrompre les sessions actives.',
+    });
+    const created = await request('POST', 'create', null, { customMissions: [customMission] }, '123456789');
+    assert.equal(created.statusCode, 201);
+    const sessionId = created.body.session.id;
+    assert.equal(created.body.session.custom_missions.length, 1);
+
+    await request('POST', 'join', sessionId, { participantId: 'custom-user', displayName: 'CustomUser' });
+    await request('POST', 'start', sessionId, {}, '123456789');
+
+    for (let missionIndex = 0; missionIndex < 3; missionIndex += 1) {
+      await request('POST', 'complete', sessionId, { participantId: 'custom-user', missionIndex });
+      const advanced = await request('POST', 'ready-next', sessionId, { participantId: 'custom-user', missionIndex });
+      assert.equal(advanced.body.session.mission_index, missionIndex + 1);
+    }
+
+    const completed = await request('POST', 'complete', sessionId, {
+      participantId: 'custom-user',
+      missionIndex: 3,
+    });
+    assert.equal(completed.statusCode, 200);
+    const room = await request('GET', null, sessionId);
+    assert.equal(room.body.session.status, 'completed');
+    assert.equal(room.body.session.custom_missions[0].id, customMission.id);
   } finally {
     if (previousUrl === undefined) delete process.env.SUPABASE_URL;
     else process.env.SUPABASE_URL = previousUrl;

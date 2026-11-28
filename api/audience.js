@@ -1,7 +1,21 @@
 import { randomUUID } from 'node:crypto';
 import { authorizeOrganizer, getSupabase, sendServerError } from '../lib/supabase.js';
+import { getCustomMissionValidationError } from '../src/lib/missionValidation.js';
+import { missions as builtInMissions } from '../src/data/missions.js';
 
 const localAudienceSessions = new Map();
+const maxCustomMissions = 5;
+
+function getMissionCount(session) {
+  return builtInMissions.length + (Array.isArray(session.custom_missions) ? session.custom_missions.length : 0);
+}
+
+function validateCustomMissions(value) {
+  if (!Array.isArray(value) || value.length > maxCustomMissions) {
+    return 'Ajoutez au maximum cinq missions personnalisées au parcours Audience.';
+  }
+  return value.map(getCustomMissionValidationError).find(Boolean) || null;
+}
 
 function getLocalSessionResponse(session) {
   const { participants, ...publicSession } = session;
@@ -92,7 +106,7 @@ function handleLocalAudience(request, response) {
       return true;
     }
     const missionIndex = Number(request.body?.missionIndex);
-    if (!Number.isInteger(missionIndex) || missionIndex < 0 || missionIndex > 2) {
+    if (!Number.isInteger(missionIndex) || missionIndex < 0 || missionIndex >= getMissionCount(session)) {
       response.status(400).json({ error: 'Mission invalide.' });
       return true;
     }
@@ -103,7 +117,8 @@ function handleLocalAudience(request, response) {
     participant.completedMissions = [...new Set([...participant.completedMissions, missionIndex])];
     participant.carryover = request.body?.carryover || participant.carryover;
     participant.updatedAt = new Date().toISOString();
-    if (missionIndex === 2 && [...session.participants.values()].every((item) => item.completedMissions.includes(2))) {
+    if (missionIndex === getMissionCount(session) - 1 &&
+        [...session.participants.values()].every((item) => item.completedMissions.includes(missionIndex))) {
       session.status = 'completed';
     }
     response.status(200).json({ completedMissions: participant.completedMissions });
@@ -119,7 +134,8 @@ function handleLocalAudience(request, response) {
       response.status(404).json({ error: 'Session ou participant introuvable.' });
       return true;
     }
-    if (session.status !== 'running' || missionIndex !== session.mission_index || missionIndex < 0 || missionIndex > 1) {
+    if (session.status !== 'running' || missionIndex !== session.mission_index ||
+        missionIndex < 0 || missionIndex >= getMissionCount(session) - 1) {
       response.status(409).json({ error: 'Cette mission ne peut pas encore être quittée.' });
       return true;
     }
@@ -146,11 +162,18 @@ function handleLocalAudience(request, response) {
   if (!authorizeOrganizer(request, response)) return true;
 
   if (action === 'create') {
+    const customMissions = request.body?.customMissions ?? [];
+    const validationError = validateCustomMissions(customMissions);
+    if (validationError) {
+      response.status(400).json({ error: validationError });
+      return true;
+    }
     const id = randomUUID();
     const session = {
       id,
       status: 'waiting',
       mission_index: 0,
+      custom_missions: customMissions,
       mission_started_at: null,
       created_at: new Date().toISOString(),
       participants: new Map(),
@@ -196,7 +219,7 @@ function handleLocalAudience(request, response) {
       });
       return true;
     }
-    if (session.mission_index + 1 >= 3) {
+    if (session.mission_index + 1 >= getMissionCount(session)) {
       session.status = 'completed';
       response.status(200).json({ session: { ...session, participants: undefined } });
       return true;
@@ -238,7 +261,7 @@ export default async function handler(request, response) {
       }
       const { data: session, error: sessionError } = await database
         .from('audience_sessions')
-        .select('id, status, mission_index, mission_started_at, created_at')
+        .select('id, status, mission_index, custom_missions, mission_started_at, created_at')
         .eq('id', sessionId)
         .maybeSingle();
       if (sessionError) throw sessionError;
@@ -317,17 +340,18 @@ export default async function handler(request, response) {
         return;
       }
       const missionIndex = Number(request.body?.missionIndex);
-      if (!Number.isInteger(missionIndex) || missionIndex < 0 || missionIndex > 2) {
+      if (!Number.isInteger(missionIndex) || missionIndex < 0) {
         response.status(400).json({ error: 'Mission invalide.' });
         return;
       }
       const { data: session, error: sessionError } = await database
         .from('audience_sessions')
-        .select('id, status, mission_index')
+        .select('id, status, mission_index, custom_missions')
         .eq('id', sessionId)
         .maybeSingle();
       if (sessionError) throw sessionError;
-      if (!session || session.status !== 'running' || session.mission_index !== missionIndex) {
+      if (!session || session.status !== 'running' || session.mission_index !== missionIndex ||
+          missionIndex >= getMissionCount(session)) {
         response.status(409).json({ error: 'La mission envoyée ne correspond pas à la session active.' });
         return;
       }
@@ -356,14 +380,14 @@ export default async function handler(request, response) {
         .eq('id', participant.id)
         .eq('session_id', sessionId);
       if (error) throw error;
-      if (missionIndex === 2) {
+      if (missionIndex === getMissionCount(session) - 1) {
         const { data: participants, error: participantsError } = await database
           .from('audience_participants')
           .select('completed_missions')
           .eq('session_id', sessionId);
         if (participantsError) throw participantsError;
         const allCompleted = participants.length > 0 && participants.every((item) =>
-          Array.isArray(item.completed_missions) && item.completed_missions.includes(2));
+          Array.isArray(item.completed_missions) && item.completed_missions.includes(missionIndex));
         if (allCompleted) {
           const { error: sessionUpdateError } = await database
             .from('audience_sessions')
@@ -383,17 +407,18 @@ export default async function handler(request, response) {
         return;
       }
       const missionIndex = Number(request.body?.missionIndex);
-      if (!Number.isInteger(missionIndex) || missionIndex < 0 || missionIndex > 1) {
-        response.status(400).json({ error: 'Aucune mission suivante n’est disponible.' });
+      if (!Number.isInteger(missionIndex) || missionIndex < 0) {
+        response.status(400).json({ error: 'Mission invalide.' });
         return;
       }
       const { data: session, error: sessionError } = await database
         .from('audience_sessions')
-        .select('id, status, mission_index, mission_started_at, created_at')
+        .select('id, status, mission_index, custom_missions, mission_started_at, created_at')
         .eq('id', sessionId)
         .maybeSingle();
       if (sessionError) throw sessionError;
-      if (!session || session.status !== 'running' || session.mission_index !== missionIndex) {
+      if (!session || session.status !== 'running' || session.mission_index !== missionIndex ||
+          missionIndex >= getMissionCount(session) - 1) {
         response.status(409).json({ error: 'La session a déjà changé de mission ou n’est pas en cours.' });
         return;
       }
@@ -440,7 +465,7 @@ export default async function handler(request, response) {
           .eq('id', sessionId)
           .eq('status', 'running')
           .eq('mission_index', missionIndex)
-          .select('id, status, mission_index, mission_started_at, created_at')
+          .select('id, status, mission_index, custom_missions, mission_started_at, created_at')
           .maybeSingle();
         if (advanceError) throw advanceError;
         if (advancedSession) {
@@ -448,7 +473,7 @@ export default async function handler(request, response) {
         } else {
           const { data: currentSession, error: currentSessionError } = await database
             .from('audience_sessions')
-            .select('id, status, mission_index, mission_started_at, created_at')
+            .select('id, status, mission_index, custom_missions, mission_started_at, created_at')
             .eq('id', sessionId)
             .maybeSingle();
           if (currentSessionError) throw currentSessionError;
@@ -462,14 +487,21 @@ export default async function handler(request, response) {
     if (!authorizeOrganizer(request, response)) return;
 
     if (action === 'create') {
+      const customMissions = request.body?.customMissions ?? [];
+      const validationError = validateCustomMissions(customMissions);
+      if (validationError) {
+        response.status(400).json({ error: validationError });
+        return;
+      }
       const { data: session, error } = await database
         .from('audience_sessions')
         .insert({
           status: 'waiting',
           mission_index: 0,
+          custom_missions: customMissions,
           mission_started_at: null,
         })
-        .select('id, status, mission_index, mission_started_at, created_at')
+        .select('id, status, mission_index, custom_missions, mission_started_at, created_at')
         .single();
       if (error) throw error;
       response.status(201).json({ session });
@@ -483,7 +515,7 @@ export default async function handler(request, response) {
       }
       const { data: session, error: sessionError } = await database
         .from('audience_sessions')
-        .select('id, status, mission_index')
+        .select('id, status, mission_index, custom_missions')
         .eq('id', sessionId)
         .maybeSingle();
       if (sessionError) throw sessionError;
@@ -526,7 +558,7 @@ export default async function handler(request, response) {
       }
       const { data: session, error: sessionError } = await database
         .from('audience_sessions')
-        .select('id, status, mission_index')
+        .select('id, status, mission_index, custom_missions')
         .eq('id', sessionId)
         .maybeSingle();
       if (sessionError) throw sessionError;
@@ -552,7 +584,7 @@ export default async function handler(request, response) {
         }
       }
       const nextIndex = session.mission_index + 1;
-      if (nextIndex >= 3) {
+      if (nextIndex >= getMissionCount(session)) {
         const { error } = await database
           .from('audience_sessions')
           .update({ status: 'completed' })
@@ -568,7 +600,7 @@ export default async function handler(request, response) {
           mission_started_at: new Date().toISOString(),
         })
         .eq('id', sessionId)
-        .select('id, status, mission_index, mission_started_at, created_at')
+        .select('id, status, mission_index, custom_missions, mission_started_at, created_at')
         .single();
       if (error) throw error;
       response.status(200).json({ session: updated });

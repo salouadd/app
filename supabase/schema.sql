@@ -67,10 +67,20 @@ create index if not exists quiz_results_by_session_score_time
 create table if not exists public.audience_sessions (
   id uuid primary key default gen_random_uuid(),
   status text not null default 'waiting' check (status in ('waiting', 'running', 'completed')),
-  mission_index integer not null default 0 check (mission_index between 0 and 2),
+  mission_index integer not null default 0 check (mission_index >= 0),
+  custom_missions jsonb not null default '[]'::jsonb,
   mission_started_at timestamptz,
   created_at timestamptz not null default now()
 );
+
+alter table public.audience_sessions
+  add column if not exists custom_missions jsonb not null default '[]'::jsonb;
+
+alter table public.audience_sessions
+  drop constraint if exists audience_sessions_mission_index_check;
+
+alter table public.audience_sessions
+  add constraint audience_sessions_mission_index_check check (mission_index >= 0);
 
 create table if not exists public.audience_participants (
   id uuid primary key default gen_random_uuid(),
@@ -101,3 +111,6 @@ alter table public.quiz_results enable row level security;
 alter table public.quiz_progress enable row level security;
 alter table public.audience_sessions enable row level security;
 alter table public.audience_participants enable row level security;
+
+grant usage on schema public to service_role;
+grant select, insert, update on table public.audience_sessions, public.audience_participants to service_role;
